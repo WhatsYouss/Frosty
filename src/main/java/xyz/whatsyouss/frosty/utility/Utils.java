@@ -849,4 +849,9 @@ public class Utils {
         }
         return -1;
     }
+
+    public static boolean inSkyblock() {
+        String sidebar = Utils.stripColor(Utils.getScoreboardSidebarLines().toString().toLowerCase());
+        return sidebar.contains("skyblock");
+    }
 }

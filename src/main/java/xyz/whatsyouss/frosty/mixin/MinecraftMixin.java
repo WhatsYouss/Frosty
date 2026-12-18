@@ -104,9 +104,6 @@ public abstract class MinecraftMixin {
                 if (sidebar.contains("skyblock")) {
                     frosty$skyblockUpdateChecked = true;
                     UpdateChecker.notifyIfAvailable();
-                    if (!ModuleManager.update.ignoreNotifications.isToggled()) {
-                        Utils.addChatMessage("Ignore this notification in Module-Update", "在版本更新模块中忽略该提示");
-                    }
                 }
             }
             Frosty.EVENT_BUS.post(new PreUpdateEvent());

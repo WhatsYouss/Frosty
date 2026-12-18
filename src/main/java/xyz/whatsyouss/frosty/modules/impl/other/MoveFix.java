@@ -24,6 +24,11 @@ public class MoveFix extends Module {
     }
 
     @Override
+    public void onDisable() {
+        Rotations.resetSilentMoveFix();
+    }
+
+    @Override
     public String getDesc() {
         if (UI.lang.getValue() == 1) {
             return "修正静默转向时的移动";

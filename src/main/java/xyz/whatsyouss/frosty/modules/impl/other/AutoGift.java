@@ -31,6 +31,10 @@ public class AutoGift extends Module {
             return;
         }
 
+        if (!Utils.inSkyblock()) {
+            return;
+        }
+
         double interactRange = 4.5;
 
         for (Entity entity : mc.level.entitiesForRendering()) {

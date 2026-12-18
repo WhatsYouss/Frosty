@@ -1,8 +1,10 @@
 package xyz.whatsyouss.frosty.utility;
 
 import meteordevelopment.orbit.EventHandler;
+import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
 import xyz.whatsyouss.frosty.events.impl.*;
 import xyz.whatsyouss.frosty.modules.Module;
 import xyz.whatsyouss.frosty.modules.impl.other.MoveFix;
@@ -35,8 +37,25 @@ public class Rotations {
     private static float smoothStartYaw;
     private static float smoothStartPitch;
     private static int lastRotationUpdateTick = -1;
-    private static double silentSidewaysError;
-    private static double silentForwardError;
+    private static final DirectionalInput[] EIGHT_DIRECTIONS = new DirectionalInput[]{
+            DirectionalInput.FORWARDS,
+            DirectionalInput.FORWARDS_LEFT,
+            DirectionalInput.LEFT,
+            DirectionalInput.BACKWARDS_LEFT,
+            DirectionalInput.BACKWARDS,
+            DirectionalInput.BACKWARDS_RIGHT,
+            DirectionalInput.RIGHT,
+            DirectionalInput.FORWARDS_RIGHT
+    };
+    private static boolean silentAnchorValid;
+    private static double silentAnchorX;
+    private static double silentAnchorZ;
+    private static double silentAnchorWishX;
+    private static double silentAnchorWishZ;
+    private static double silentLastPlayerX;
+    private static double silentLastPlayerZ;
+    private static int silentAnchorEntityId = Integer.MIN_VALUE;
+    private static DirectionalInput lastSilentInput = DirectionalInput.NONE;
 
     private static class RotationRequest {
         public final float yaw;
@@ -112,8 +131,12 @@ public class Rotations {
                 smoothRotating = true;
                 rotating = true;
             } else {
-                serverYaw = highestPriorityRequest.yaw;
-                serverPitch = highestPriorityRequest.pitch;
+                if (!rotating && mc.player != null) {
+                    serverYaw = mc.player.getYRot();
+                    serverPitch = mc.player.getXRot();
+                }
+                serverYaw = getServerGCDFixedRotation(highestPriorityRequest.yaw, serverYaw, true);
+                serverPitch = Mth.clamp(getServerGCDFixedRotation(highestPriorityRequest.pitch, serverPitch, false), -90.0F, 90.0F);
                 rotating = true;
                 smoothRotating = false;
 
@@ -164,13 +187,14 @@ public class Rotations {
         }
     }
 
-    private static float getServerGCDFixedRotation(float targetRotation, float currentRotation) {
+    private static float getServerGCDFixedRotation(float targetRotation, float currentRotation, boolean wrap) {
         if (mc.options == null) return targetRotation;
         float sensitivity = mc.options.sensitivity().get().floatValue();
         float f = sensitivity * 0.6F + 0.2F;
         float gcd = f * f * f * 8.0F * 0.15F;
+        if (gcd <= 0.0F) return targetRotation;
 
-        float delta = Mth.wrapDegrees(targetRotation - currentRotation);
+        float delta = wrap ? Mth.wrapDegrees(targetRotation - currentRotation) : (targetRotation - currentRotation);
         int pixels = Math.round(delta / gcd);
         return currentRotation + (pixels * gcd);
     }
@@ -190,8 +214,8 @@ public class Rotations {
         smoothProgress += progressStep;
         if (smoothProgress >= 1.0f) {
             smoothProgress = 1.0f;
-            serverYaw = getServerGCDFixedRotation(targetYaw, serverYaw);
-            serverPitch = getServerGCDFixedRotation(targetPitch, serverPitch);
+            serverYaw = getServerGCDFixedRotation(targetYaw, serverYaw, true);
+            serverPitch = Mth.clamp(getServerGCDFixedRotation(targetPitch, serverPitch, false), -90.0F, 90.0F);
             return;
         }
 
@@ -202,8 +226,8 @@ public class Rotations {
         float lerpYaw = smoothStartYaw + Mth.wrapDegrees(targetYaw - smoothStartYaw) * t;
         float lerpPitch = smoothStartPitch + (targetPitch - smoothStartPitch) * t;
 
-        serverYaw = getServerGCDFixedRotation(lerpYaw, serverYaw);
-        serverPitch = getServerGCDFixedRotation(lerpPitch, serverPitch);
+        serverYaw = getServerGCDFixedRotation(lerpYaw, serverYaw, true);
+        serverPitch = Mth.clamp(getServerGCDFixedRotation(lerpPitch, serverPitch, false), -90.0F, 90.0F);
     }
 
     @EventHandler
@@ -234,116 +258,206 @@ public class Rotations {
     }
 
     public static DirectionalInput calculateCorrectedInput(DirectionalInput originalInput, float originalYaw, float serverYaw) {
+        return calculateCorrectedInput(originalInput, originalYaw, serverYaw, false);
+    }
+
+    public static DirectionalInput calculateCorrectedInput(DirectionalInput originalInput, float originalYaw, float serverYaw, boolean jumping) {
         if (!originalInput.isMoving()) {
             resetSilentMoveFix();
             return DirectionalInput.NONE;
         }
 
-        float yawDifference = Mth.wrapDegrees(serverYaw - originalYaw);
-
-        Vec2 originalMovement = getMovementVectorFromInput(originalInput);
-
-        Vec2 correctedMovement = rotateMovementVector(originalMovement, yawDifference);
-
-        if (MoveFix.isSilent()) {
-            return getSilentInputFromMovementVector(correctedMovement);
-        }
-
-        return getInputFromMovementVector(correctedMovement);
-    }
-
-    private static DirectionalInput getSilentInputFromMovementVector(Vec2 movement) {
-        float max = Math.max(Math.abs(movement.x), Math.abs(movement.y));
-        if (max < 0.1f) {
+        Vec2 wishWorld = inputToWorldDirection(originalInput, originalYaw);
+        if (wishWorld.lengthSquared() < 1.0E-6f) {
             resetSilentMoveFix();
             return DirectionalInput.NONE;
         }
 
-        double desiredSideways = Mth.clamp(movement.x / max, -1.0f, 1.0f);
-        double desiredForward = Mth.clamp(movement.y / max, -1.0f, 1.0f);
-
-        int sideways = getDitheredAxis(desiredSideways, true);
-        int forward = getDitheredAxis(desiredForward, false);
-
-        return new DirectionalInput(forward > 0, forward < 0, sideways < 0, sideways > 0);
-    }
-
-    private static int getDitheredAxis(double desired, boolean sideways) {
-        double error = sideways ? silentSidewaysError : silentForwardError;
-        error += desired;
-
-        int output = 0;
-        if (error >= 0.5) {
-            output = 1;
-            error -= 1.0;
-        } else if (error <= -0.5) {
-            output = -1;
-            error += 1.0;
+        if (MoveFix.isSilent()) {
+            return getSilentInputFromWorldDirection(wishWorld.x, wishWorld.y, serverYaw, jumping);
         }
 
-        if (sideways) {
-            silentSidewaysError = Mth.clamp(error, -1.0, 1.0);
+        resetSilentMoveFix();
+        return getStrictInputFromWorldDirection(wishWorld.x, wishWorld.y, serverYaw);
+    }
+
+    private static DirectionalInput getStrictInputFromWorldDirection(double wishX, double wishZ, float serverYaw) {
+        DirectionalInput bestInput = DirectionalInput.NONE;
+        double bestDot = -Double.MAX_VALUE;
+
+        for (DirectionalInput candidate : EIGHT_DIRECTIONS) {
+            Vec2 dir = inputToWorldDirection(candidate, serverYaw);
+            double dot = dir.x * wishX + dir.y * wishZ;
+            if (dot > bestDot) {
+                bestDot = dot;
+                bestInput = candidate;
+            }
+        }
+
+        return bestInput;
+    }
+
+    private static DirectionalInput getSilentInputFromWorldDirection(double wishX, double wishZ, float serverYaw, boolean jumping) {
+        if (mc.player == null) {
+            return getStrictInputFromWorldDirection(wishX, wishZ, serverYaw);
+        }
+
+        double playerX = mc.player.getX();
+        double playerZ = mc.player.getZ();
+        int entityId = mc.player.getId();
+
+        boolean movedTooFar = silentAnchorValid
+                && ((playerX - silentLastPlayerX) * (playerX - silentLastPlayerX)
+                + (playerZ - silentLastPlayerZ) * (playerZ - silentLastPlayerZ)) > 4.0;
+        boolean directionChanged = silentAnchorValid
+                && (wishX * silentAnchorWishX + wishZ * silentAnchorWishZ) < 0.999;
+
+        if (!silentAnchorValid
+                || silentAnchorEntityId != entityId
+                || movedTooFar
+                || directionChanged
+                || mc.player.horizontalCollision
+                || mc.player.hurtTime > 0) {
+            silentAnchorValid = true;
+            silentAnchorEntityId = entityId;
+            silentAnchorX = playerX;
+            silentAnchorZ = playerZ;
+            silentAnchorWishX = wishX;
+            silentAnchorWishZ = wishZ;
+        }
+
+        silentLastPlayerX = playerX;
+        silentLastPlayerZ = playerZ;
+
+        double nPerpX = -wishZ;
+        double nPerpZ = wishX;
+
+        double crossTrackPosError = (playerX - silentAnchorX) * nPerpX + (playerZ - silentAnchorZ) * nPerpZ;
+        crossTrackPosError = Mth.clamp(crossTrackPosError, -0.25, 0.25);
+
+        Vec3 velocity = mc.player.getDeltaMovement();
+        double vPerp = velocity.x * nPerpX + velocity.z * nPerpZ;
+
+        if (jumping && mc.player.onGround() && mc.player.isSprinting()) {
+            float serverRad = serverYaw * ((float) Math.PI / 180.0F);
+            double jumpBoostX = -Mth.sin(serverRad) * 0.2;
+            double jumpBoostZ = Mth.cos(serverRad) * 0.2;
+            vPerp += jumpBoostX * nPerpX + jumpBoostZ * nPerpZ;
+        }
+
+        float friction = 0.91f;
+        double accel;
+        if (mc.player.onGround()) {
+            BlockPos belowPos = mc.player.getBlockPosBelowThatAffectsMyMovement();
+            float blockFriction = mc.level != null
+                    ? mc.level.getBlockState(belowPos).getBlock().getFriction()
+                    : 0.6f;
+            friction = blockFriction * 0.91f;
+            float slipperinessFactor = 0.21600002f / (blockFriction * blockFriction * blockFriction);
+            accel = mc.player.getSpeed() * slipperinessFactor;
         } else {
-            silentForwardError = Mth.clamp(error, -1.0, 1.0);
+            accel = mc.player.isSprinting() ? 0.026 : 0.02;
+        }
+        if (mc.player.isCrouching()) {
+            accel *= 0.3;
+        }
+        if (mc.player.isUsingItem() && !mc.player.isPassenger()) {
+            accel *= 0.2;
+        }
+        accel = Math.max(0.01, accel);
+
+        double tau = Mth.clamp(1.0 / Math.max(0.15, 1.0 - friction), 1.0, 3.0);
+
+        DirectionalInput bestNeg = null;
+        double bestNegAlong = -Double.MAX_VALUE;
+        double bestNegCross = 0.0;
+
+        DirectionalInput bestPos = null;
+        double bestPosAlong = -Double.MAX_VALUE;
+        double bestPosCross = 0.0;
+
+        DirectionalInput closestOverall = DirectionalInput.NONE;
+        double closestAlong = -Double.MAX_VALUE;
+
+        for (DirectionalInput candidate : EIGHT_DIRECTIONS) {
+            Vec2 dir = inputToWorldDirection(candidate, serverYaw);
+            double along = dir.x * wishX + dir.y * wishZ;
+            double cross = dir.x * nPerpX + dir.y * nPerpZ;
+
+            if (along > closestAlong) {
+                closestAlong = along;
+                closestOverall = candidate;
+            }
+            if (cross <= 1.0E-6 && along > bestNegAlong) {
+                bestNegAlong = along;
+                bestNegCross = cross;
+                bestNeg = candidate;
+            }
+            if (cross >= -1.0E-6 && along > bestPosAlong) {
+                bestPosAlong = along;
+                bestPosCross = cross;
+                bestPos = candidate;
+            }
         }
 
-        return output;
+        if (closestAlong > 0.9999 && Math.abs(crossTrackPosError) < 0.015 && Math.abs(vPerp) < 0.015) {
+            lastSilentInput = closestOverall;
+            return closestOverall;
+        }
+
+        if (bestNeg == null) {
+            lastSilentInput = bestPos != null ? bestPos : closestOverall;
+            return lastSilentInput;
+        }
+        if (bestPos == null || bestNeg.equals(bestPos)) {
+            lastSilentInput = bestNeg;
+            return bestNeg;
+        }
+
+        double predNeg = Math.abs(crossTrackPosError + tau * (vPerp + accel * bestNegCross));
+        double predPos = Math.abs(crossTrackPosError + tau * (vPerp + accel * bestPosCross));
+
+        final double hysteresis = 0.005;
+        if (bestNeg.equals(lastSilentInput) && predNeg <= predPos + hysteresis) {
+            return bestNeg;
+        }
+        if (bestPos.equals(lastSilentInput) && predPos <= predNeg + hysteresis) {
+            return bestPos;
+        }
+
+        DirectionalInput chosen;
+        if (Math.abs(predNeg - predPos) <= 1.0E-6) {
+            chosen = bestNegAlong >= bestPosAlong ? bestNeg : bestPos;
+        } else {
+            chosen = predNeg < predPos ? bestNeg : bestPos;
+        }
+
+        lastSilentInput = chosen;
+        return chosen;
     }
 
-    private static void resetSilentMoveFix() {
-        silentSidewaysError = 0.0;
-        silentForwardError = 0.0;
+    public static void resetSilentMoveFix() {
+        silentAnchorValid = false;
+        silentAnchorEntityId = Integer.MIN_VALUE;
+        lastSilentInput = DirectionalInput.NONE;
     }
 
-    private static Vec2 getMovementVectorFromInput(DirectionalInput input) {
-        float forward = 0;
-        float sideways = 0;
-
-        if (input.getForwards() && !input.getBackwards()) {
-            forward = 1;
-        } else if (input.getBackwards() && !input.getForwards()) {
-            forward = -1;
+    private static Vec2 inputToWorldDirection(DirectionalInput input, float yaw) {
+        float forward = (input.isForwards() ? 1.0f : 0.0f) - (input.isBackwards() ? 1.0f : 0.0f);
+        float sideways = (input.isLeft() ? 1.0f : 0.0f) - (input.isRight() ? 1.0f : 0.0f);
+        if (forward == 0.0f && sideways == 0.0f) {
+            return Vec2.ZERO;
         }
 
-        if (input.getLeft() && !input.getRight()) {
-            sideways = -1;
-        } else if (input.getRight() && !input.getLeft()) {
-            sideways = 1;
-        }
+        float invLen = (float) (1.0 / Math.hypot(sideways, forward));
+        sideways *= invLen;
+        forward *= invLen;
 
-        return new Vec2(sideways, forward);
-    }
+        float rad = yaw * ((float) Math.PI / 180.0F);
+        float sin = Mth.sin(rad);
+        float cos = Mth.cos(rad);
 
-    private static Vec2 rotateMovementVector(Vec2 movement, float yawDifference) {
-        double radians = Math.toRadians(yawDifference);
-        float cos = (float) Math.cos(radians);
-        float sin = (float) Math.sin(radians);
-
-        float newX = movement.x * cos - movement.y * sin;
-        float newY = movement.x * sin + movement.y * cos;
-
-        return new Vec2(newX, newY);
-    }
-
-    private static DirectionalInput getInputFromMovementVector(Vec2 movement) {
-        final float THRESHOLD = 0.1f;
-
-        boolean forward = movement.y > THRESHOLD;
-        boolean backward = movement.y < -THRESHOLD;
-        boolean left = movement.x < -THRESHOLD;
-        boolean right = movement.x > THRESHOLD;
-
-        if (forward && backward) {
-            forward = Math.abs(movement.y) > Math.abs(-movement.y);
-            backward = !forward;
-        }
-
-        if (left && right) {
-            left = Math.abs(movement.x) > Math.abs(-movement.x);
-            right = !left;
-        }
-
-        return new DirectionalInput(forward, backward, left, right);
+        return new Vec2(sideways * cos - forward * sin, forward * cos + sideways * sin);
     }
 
 }

@@ -20,8 +20,8 @@ public abstract class KeyboardInputMixin extends ClientInputMixin {
     @Shadow @Final private Options options;
 
     @Unique
-    private DirectionalInput frosty$getCorrectedInput() {
-        if (MoveFix.shouldApply() &&  mc.player != null) {
+    private DirectionalInput frosty$getCorrectedInput(boolean jumping) {
+        if (MoveFix.shouldApply() && mc.player != null) {
             Rotations.updateServerRotation();
 
             DirectionalInput originalInput = new DirectionalInput(
@@ -34,7 +34,8 @@ public abstract class KeyboardInputMixin extends ClientInputMixin {
             return Rotations.calculateCorrectedInput(
                     originalInput,
                     mc.player.getYRot(),
-                    Rotations.lastServerYaw
+                    Rotations.serverYaw,
+                    jumping
             );
         }
 
@@ -49,10 +50,11 @@ public abstract class KeyboardInputMixin extends ClientInputMixin {
     @ModifyExpressionValue(method = "tick", at = @At(value = "NEW", target = "(ZZZZZZZ)Lnet/minecraft/world/entity/player/Input;"))
     private Input modifyInput(Input original) {
         if (!MoveFix.shouldApply() || mc.player == null) {
+            Rotations.resetSilentMoveFix();
             return original;
         }
 
-        DirectionalInput corrected = frosty$getCorrectedInput();
+        DirectionalInput corrected = frosty$getCorrectedInput(original.jump());
 
         return new Input(
                 corrected.isForwards(),

@@ -5,6 +5,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -15,29 +16,42 @@ public class RotationUtils {
 
     private static final Minecraft mc = Minecraft.getInstance();
 
-    private static float getGCDFixedRotation(float targetRotation, float currentRotation) {
-        if (mc.options == null || mc.player == null) return targetRotation;
+    private static float getRotationGCD() {
         float sensitivity = mc.options.sensitivity().get().floatValue();
         float f = sensitivity * 0.6F + 0.2F;
-        float gcd = f * f * f * 8.0F * 0.15F;
+        return f * f * f * 8.0F * 0.15F;
+    }
+
+    private static float getGCDFixedRotation(float targetRotation, float currentRotation) {
+        if (mc.options == null || mc.player == null) return targetRotation;
+        float gcd = getRotationGCD();
+        if (gcd <= 0.0F) return targetRotation;
 
         float delta = Mth.wrapDegrees(targetRotation - currentRotation);
         int pixels = Math.round(delta / gcd);
         return currentRotation + (pixels * gcd);
     }
 
+    private static float stepRotation(float targetRotation, float currentRotation, float smoothness) {
+        float delta = wrapDegrees(targetRotation - currentRotation);
+        float divisor = Math.max(1.0F, smoothness);
+        float nextRotation = currentRotation + delta / divisor;
+        float fixedRotation = getGCDFixedRotation(nextRotation, currentRotation);
+        if (mc.options != null && mc.player != null && fixedRotation == currentRotation) {
+            float gcd = getRotationGCD();
+            if (gcd > 0.0F && Math.abs(delta) >= 0.5F * gcd) {
+                return currentRotation + Math.copySign(gcd, delta);
+            }
+        }
+        return fixedRotation;
+    }
+
     public static void setYawTo(float targetYaw, float smoothness) {
-        float currentYaw = mc.player.getYRot();
-        float delta = wrapDegrees(targetYaw - currentYaw);
-        float nextYaw = currentYaw + delta / smoothness;
-        mc.player.setYRot(getGCDFixedRotation(nextYaw, currentYaw));
+        mc.player.setYRot(stepRotation(targetYaw, mc.player.getYRot(), smoothness));
     }
 
     public static void setPitchTo(float targetPitch, float smoothness) {
-        float currentPitch = mc.player.getXRot();
-        float delta = wrapDegrees(targetPitch - currentPitch);
-        float nextPitch = currentPitch + delta / smoothness;
-        mc.player.setXRot(getGCDFixedRotation(nextPitch, currentPitch));
+        mc.player.setXRot(Mth.clamp(stepRotation(targetPitch, mc.player.getXRot(), smoothness), -90.0F, 90.0F));
     }
 
     public static void aim(LocalPlayer target, float smoothness) {
@@ -82,7 +96,12 @@ public class RotationUtils {
     }
 
     public static boolean isPossibleToHit(Entity target, double reach, float[] rotations) {
-        if (mc.player == null || target == null) return false;
+        return raycastEntity(target, reach, rotations) != null;
+    }
+
+    public static EntityHitResult raycastEntity(Entity target, double reach, float[] rotations) {
+        if (mc.player == null || mc.level == null || target == null || rotations == null) return null;
+        if (!target.isPickable()) return null;
 
         Vec3 eyePos = mc.player.getEyePosition();
 
@@ -99,24 +118,23 @@ public class RotationUtils {
 
         Vec3 endPos = eyePos.add(direction.scale(reach));
 
-        BlockHitResult blockHit = mc.level.clip(new ClipContext(eyePos, endPos, ClipContext.Block.COLLIDER,
+        BlockHitResult blockHit = mc.level.clip(new ClipContext(eyePos, endPos, ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE, mc.player));
 
+        double maxDist = reach;
         if (blockHit.getType() != HitResult.Type.MISS) {
-            double blockDistSq = blockHit.getLocation().distanceToSqr(eyePos);
-            double targetDistSq = target.getBoundingBox().getCenter().distanceToSqr(eyePos);
-            if (blockDistSq < targetDistSq) {
-                return false;
-            }
+            maxDist = blockHit.getLocation().distanceTo(eyePos);
+            endPos = blockHit.getLocation();
         }
 
+        AABB searchBox = mc.player.getBoundingBox().expandTowards(direction.scale(maxDist)).inflate(1.0);
         EntityHitResult entityHit = ProjectileUtil.getEntityHitResult(mc.player, eyePos, endPos,
-                target.getBoundingBox().inflate(0.3),
-                e -> e == target,
-                reach
+                searchBox,
+                e -> !e.isSpectator() && e.isPickable(),
+                maxDist * maxDist
         );
 
-        return entityHit != null && entityHit.getEntity() == target;
+        return entityHit != null && entityHit.getEntity() == target ? entityHit : null;
     }
 
     public static void aimAtEntity(Entity target, float heightFraction, float smoothness) {
