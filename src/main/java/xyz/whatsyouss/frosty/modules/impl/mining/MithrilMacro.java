@@ -8,13 +8,13 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.ClipContext;
 import xyz.whatsyouss.frosty.events.impl.PreUpdateEvent;
 import xyz.whatsyouss.frosty.interfaces.IKeyMapping;
 import xyz.whatsyouss.frosty.modules.Module;
-import xyz.whatsyouss.frosty.modules.ModuleManager;
 import xyz.whatsyouss.frosty.settings.impl.ButtonSetting;
 import xyz.whatsyouss.frosty.settings.impl.SelectSetting;
 import xyz.whatsyouss.frosty.settings.impl.SliderSetting;
@@ -24,13 +24,18 @@ import xyz.whatsyouss.frosty.utility.Utils;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class MithrilMacro extends Module {
 
-    private static final long FAILED_TARGET_COOLDOWN_MS = 1_200L;
+    private static final long FAILED_TARGET_COOLDOWN_MS = 5_000L;
+    private static final long AIM_BLOCKED_COOLDOWN_MS = 2_500L;
+    private static final long AIM_BLOCKED_TIMEOUT_MS = 350L;
+    private static final double MIN_FACE_MARGIN = 0.03;
 
     private final String[] mithrilTypes = new String[]{"Gray", "Prismarine", "Blue"};
     private final String[] CNmithrilTypes = new String[]{"灰色", "海晶石类", "蓝色"};
@@ -42,13 +47,16 @@ public class MithrilMacro extends Module {
     private int toolSlot = -1;
 
     private long targetStartTime;
+    private long aimBlockedSince;
+    private int blockTransitions;
     private BlockPos targetPos;
     private Block lastTarget;
     private Vec3 targetHitVec;
-    private BlockPos skippedTargetPos;
-    private long skippedTargetUntil;
+    private Direction targetFace;
+    private final Map<BlockPos, Long> skippedTargets = new HashMap<>();
 
     private boolean startPacketSent = false;
+    private boolean holdingAttackKey = false;
 
     public MithrilMacro() {
         super("MithrilMacro", "秘银宏", category.Mining);
@@ -67,8 +75,8 @@ public class MithrilMacro extends Module {
 //            ModuleManager.commissionMacro.disable();
 //        }
         if (!Utils.nullCheck()) return;
-        skippedTargetPos = null;
-        skippedTargetUntil = 0L;
+        skippedTargets.clear();
+        holdingAttackKey = false;
         toolSlot = -1;
         for (int i = 0; i < 9; i++) {
             var stack = mc.player.getInventory().getItem(i);
@@ -89,9 +97,11 @@ public class MithrilMacro extends Module {
     @Override
     public void onDisable() {
         resetTarget();
-        if (mc.options.keyAttack.isDown()) {
+        skippedTargets.clear();
+        if (mc.options != null && mc.options.keyAttack.isDown()) {
             IKeyMapping.get(mc.options.keyAttack).setDown(false);
         }
+        holdingAttackKey = false;
     }
 
     @EventHandler
@@ -100,26 +110,46 @@ public class MithrilMacro extends Module {
             return;
         }
 
-        if (mc.player.getInventory().getSelectedSlot() != toolSlot && toolSlot != -1)
+        boolean switchedSlot = false;
+        if (toolSlot != -1 && mc.player.getInventory().getSelectedSlot() != toolSlot) {
             mc.player.getInventory().setSelectedSlot(toolSlot);
+            switchedSlot = true;
+        }
 
-        if (!mc.mouseHandler.isMouseGrabbed() && !aimCheck.isEnabled) {
-            if (mc.gui.screen() == null) {
+        if (!aimCheck.isToggled() && mc.gui.screen() == null) {
+            if (!mc.mouseHandler.isMouseGrabbed()) {
                 mc.mouseHandler.grabMouse();
+            }
+            if (!mc.options.keyAttack.isDown()) {
                 IKeyMapping.get(mc.options.keyAttack).setDown(true);
             }
-        }
-        if (!mc.options.keyAttack.isDown() && !aimCheck.isEnabled) {
-            IKeyMapping.get(mc.options.keyAttack).setDown(true);
+            holdingAttackKey = true;
+        } else if (holdingAttackKey) {
+            if (mc.options.keyAttack.isDown()) {
+                IKeyMapping.get(mc.options.keyAttack).setDown(false);
+            }
+            holdingAttackKey = false;
         }
 
-        if (targetPos != null && !isValidTarget(targetPos))
-            resetTarget();
+        if (targetPos != null) {
+            if (!isValidTarget(targetPos)) {
+                resetTarget();
+            } else if (!canClipTarget(targetPos, targetHitVec)) {
+                HitCandidate updated = findBestHit(targetPos);
+                if (updated == null) {
+                    resetTarget();
+                } else {
+                    targetHitVec = updated.hitVec();
+                    targetFace = updated.face();
+                    aimBlockedSince = 0L;
+                }
+            }
+        }
 
+        long maxBreakMs = (long) (maxBreaktime.getInput() * 1000.0);
         if (targetPos != null
-                && System.currentTimeMillis() - targetStartTime > maxBreaktime.getInput() * 1000) {
-            skippedTargetPos = targetPos;
-            skippedTargetUntil = System.currentTimeMillis() + FAILED_TARGET_COOLDOWN_MS;
+                && System.currentTimeMillis() - targetStartTime > maxBreakMs) {
+            skipTarget(targetPos, Math.max(FAILED_TARGET_COOLDOWN_MS, maxBreakMs * 2L));
             resetTarget();
         }
 
@@ -127,17 +157,45 @@ public class MithrilMacro extends Module {
 
         if (targetPos != null && targetHitVec != null) {
             RotationUtils.aimByPos(targetHitVec, (float) rotateSmoothing.getInput() + 2);
-            if (!aimCheck.isToggled() || isLookingAt(targetPos)) breakBlock(targetPos);
+            if (switchedSlot) {
+                return;
+            }
+
+            float[] targetAngles = RotationUtils.getYawPitchTo(mc.player.getEyePosition(), targetHitVec);
+            float yawErr = Math.abs(Mth.wrapDegrees(targetAngles[0] - mc.player.getYRot()));
+            float pitchErr = Math.abs(targetAngles[1] - mc.player.getXRot());
+            boolean aimed = yawErr < 1.5F && pitchErr < 1.5F;
+
+            if (aimCheck.isToggled()) {
+                if (isLookingAt(targetPos)) {
+                    aimBlockedSince = 0L;
+                    breakBlock(targetPos);
+                } else if (aimed) {
+                    if (aimBlockedSince == 0L) {
+                        aimBlockedSince = System.currentTimeMillis();
+                    } else if (System.currentTimeMillis() - aimBlockedSince > AIM_BLOCKED_TIMEOUT_MS) {
+                        skipTarget(targetPos, AIM_BLOCKED_COOLDOWN_MS);
+                        resetTarget();
+                    }
+                } else {
+                    aimBlockedSince = 0L;
+                }
+            } else if (isLookingAt(targetPos) || aimed) {
+                breakBlock(targetPos);
+            }
         }
     }
 
     private void findBestTarget() {
+        long now = System.currentTimeMillis();
+        skippedTargets.entrySet().removeIf(entry -> now >= entry.getValue() || !isValidTarget(entry.getKey()));
+
         List<MithrilNode> nodes = new ArrayList<>();
         BlockPos playerPos = mc.player.blockPosition();
 
-        for (int x = -3; x <= 3; x++) {
-            for (int y = -2; y <= 2; y++) {
-                for (int z = -3; z <= 3; z++) {
+        for (int x = -4; x <= 4; x++) {
+            for (int y = -3; y <= 4; y++) {
+                for (int z = -4; z <= 4; z++) {
                     BlockPos pos = playerPos.offset(x, y, z);
 
                     if (isTemporarilySkipped(pos)) continue;
@@ -148,18 +206,21 @@ public class MithrilMacro extends Module {
                     int weight = getWeight(pos);
                     if (weight <= 0) continue;
 
-                    Vec3 hitVec = getVisibleHitVec(pos);
-                    if (hitVec != null) nodes.add(new MithrilNode(pos, hitVec, weight));
+                    HitCandidate hit = findBestHit(pos);
+                    if (hit != null) nodes.add(new MithrilNode(pos, hit.hitVec(), hit.face(), weight));
                 }
             }
         }
 
         MithrilNode best = selectBest(nodes);
         if (best != null) {
-            targetPos       = best.pos;
-            targetHitVec    = best.hitVec;
-            targetStartTime = System.currentTimeMillis();
-            startPacketSent = false;
+            targetPos        = best.pos;
+            targetHitVec     = best.hitVec;
+            targetFace       = best.face;
+            targetStartTime  = System.currentTimeMillis();
+            aimBlockedSince  = 0L;
+            blockTransitions = 0;
+            startPacketSent  = false;
         }
     }
 
@@ -175,10 +236,12 @@ public class MithrilMacro extends Module {
 
         Vec3 eyes = mc.player.getEyePosition();
         float curYaw = mc.player.getYRot();
+        float curPitch = mc.player.getXRot();
         for (MithrilNode n : nodes) {
-            double dx = n.hitVec.x - eyes.x, dz = n.hitVec.z - eyes.z;
-            float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-            n.angle = Math.abs(Mth.wrapDegrees(targetYaw - curYaw));
+            float[] angles = RotationUtils.getYawPitchTo(eyes, n.hitVec);
+            float yawDiff = Math.abs(Mth.wrapDegrees(angles[0] - curYaw));
+            float pitchDiff = Math.abs(angles[1] - curPitch);
+            n.angle = (float) Math.hypot(yawDiff, pitchDiff);
         }
 
         List<MithrilNode> hi = nodes.stream().filter(n -> n.weight >= 100).collect(Collectors.toList());
@@ -199,23 +262,95 @@ public class MithrilMacro extends Module {
         return hiMin.orElse(loMin.orElse(null));
     }
 
-    private Vec3 getVisibleHitVec(BlockPos pos) {
+    private double getSafeReachSq() {
+        double reach = mc.player != null ? mc.player.blockInteractionRange() : 4.5;
+        double safeReach = Math.max(1.0, reach - 0.05);
+        return safeReach * safeReach;
+    }
+
+    private HitCandidate findBestHit(BlockPos pos) {
         if (mc.player == null || mc.level == null) return null;
 
-        Vec3 eyes   = mc.player.getEyePosition();
+        Vec3 eyes = mc.player.getEyePosition();
+        double reach = mc.player.blockInteractionRange();
+        double maxReachSq = getSafeReachSq();
         Vec3 center = Vec3.atCenterOf(pos);
 
+        if (eyes.distanceToSqr(center) > (reach + 1.0) * (reach + 1.0)) {
+            return null;
+        }
+
+        List<Vec3> aimPoints = new ArrayList<>(4);
+        aimPoints.add(center);
+        for (Direction dir : Direction.values()) {
+            double dot = (eyes.x - center.x) * dir.getStepX()
+                    + (eyes.y - center.y) * dir.getStepY()
+                    + (eyes.z - center.z) * dir.getStepZ();
+            if (dot > 0.5) {
+                aimPoints.add(center.add(dir.getStepX() * 0.45, dir.getStepY() * 0.45, dir.getStepZ() * 0.45));
+            }
+        }
+
+        HitCandidate best = null;
+        double bestMargin = -1.0;
+        double bestDistSq = Double.MAX_VALUE;
+
+        for (Vec3 aimPoint : aimPoints) {
+            BlockHitResult result = mc.level.clip(new ClipContext(
+                    eyes, aimPoint,
+                    ClipContext.Block.OUTLINE,
+                    ClipContext.Fluid.NONE,
+                    mc.player));
+            if (result == null || result.getType() != HitResult.Type.BLOCK || !result.getBlockPos().equals(pos)) {
+                continue;
+            }
+
+            Vec3 hitVec = result.getLocation();
+            double distSq = eyes.distanceToSqr(hitVec);
+            if (distSq > maxReachSq) {
+                continue;
+            }
+
+            double margin = getFaceMargin(pos, result.getDirection(), hitVec);
+            if (margin < MIN_FACE_MARGIN) {
+                continue;
+            }
+
+            if (margin > bestMargin + 1e-4 || (Math.abs(margin - bestMargin) <= 1e-4 && distSq < bestDistSq)) {
+                bestMargin = margin;
+                bestDistSq = distSq;
+                best = new HitCandidate(hitVec, result.getDirection());
+            }
+        }
+
+        return best;
+    }
+
+    private double getFaceMargin(BlockPos pos, Direction face, Vec3 hitVec) {
+        double rx = hitVec.x - pos.getX();
+        double ry = hitVec.y - pos.getY();
+        double rz = hitVec.z - pos.getZ();
+        return switch (face.getAxis()) {
+            case X -> Math.min(Math.min(ry, 1.0 - ry), Math.min(rz, 1.0 - rz));
+            case Y -> Math.min(Math.min(rx, 1.0 - rx), Math.min(rz, 1.0 - rz));
+            case Z -> Math.min(Math.min(rx, 1.0 - rx), Math.min(ry, 1.0 - ry));
+        };
+    }
+
+    private boolean canClipTarget(BlockPos pos, Vec3 hitVec) {
+        if (mc.player == null || mc.level == null || pos == null || hitVec == null) return false;
+        Vec3 eyes = mc.player.getEyePosition();
+        if (eyes.distanceToSqr(hitVec) > getSafeReachSq()) return false;
+        Vec3 rayDir = hitVec.subtract(eyes);
+        double len = rayDir.length();
+        if (len < 1e-6) return true;
+        Vec3 end = hitVec.add(rayDir.scale(0.05 / len));
         BlockHitResult result = mc.level.clip(new ClipContext(
-                eyes, center,
+                eyes, end,
                 ClipContext.Block.OUTLINE,
                 ClipContext.Fluid.NONE,
                 mc.player));
-
-        if (result != null && result.getType() == HitResult.Type.BLOCK
-                && result.getBlockPos().equals(pos)) {
-            return result.getLocation();
-        }
-        return null;
+        return result != null && result.getType() == HitResult.Type.BLOCK && result.getBlockPos().equals(pos);
     }
 
     private int getWeight(BlockPos pos) {
@@ -243,13 +378,19 @@ public class MithrilMacro extends Module {
         return !mc.level.getBlockState(pos).getShape(mc.level, pos).isEmpty() && getWeight(pos) > 0;
     }
 
+    private void skipTarget(BlockPos pos, long durationMs) {
+        if (pos == null) return;
+        skippedTargets.put(pos.immutable(), System.currentTimeMillis() + durationMs);
+    }
+
     private boolean isTemporarilySkipped(BlockPos pos) {
-        if (skippedTargetPos == null) return false;
-        if (System.currentTimeMillis() >= skippedTargetUntil) {
-            skippedTargetPos = null;
+        Long until = skippedTargets.get(pos);
+        if (until == null) return false;
+        if (System.currentTimeMillis() >= until || !isValidTarget(pos)) {
+            skippedTargets.remove(pos);
             return false;
         }
-        return skippedTargetPos.equals(pos);
+        return true;
     }
 
     private void breakBlock(BlockPos pos) {
@@ -259,6 +400,10 @@ public class MithrilMacro extends Module {
             sendAction(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos);
             lastTarget      = currentBlock;
             startPacketSent = false;
+            if (blockTransitions < 2) {
+                targetStartTime = System.currentTimeMillis();
+                blockTransitions++;
+            }
             return;
         }
 
@@ -271,36 +416,48 @@ public class MithrilMacro extends Module {
         mc.player.swing(InteractionHand.MAIN_HAND, mc.player.getItemInHand(InteractionHand.MAIN_HAND).getAttackAnimation(), true);
     }
 
+    private Direction getActionDirection(BlockPos pos) {
+        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getBlockPos().equals(pos)) {
+            return bhr.getDirection();
+        }
+        if (targetFace != null) {
+            return targetFace;
+        }
+        return BlockUtils.getDirection(pos);
+    }
+
     private void sendAction(ServerboundPlayerActionPacket.Action action, BlockPos pos) {
         mc.player.connection.send(
-                new ServerboundPlayerActionPacket(action, pos, BlockUtils.getDirection(pos)));
+                new ServerboundPlayerActionPacket(action, pos, getActionDirection(pos)));
     }
 
     private void resetTarget() {
         if (targetPos != null && startPacketSent) {
-            if (mc.hitResult instanceof BlockHitResult bhr) {
-                mc.player.connection.send(new ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, targetPos, bhr.getDirection()));
-            } else {
-                sendAction(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, targetPos);
-            }
+            sendAction(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, targetPos);
         }
-        targetPos       = null;
-        targetHitVec    = null;
-        targetStartTime = 0;
-        lastTarget      = null;
-        startPacketSent = false;
+        targetPos        = null;
+        targetHitVec     = null;
+        targetFace       = null;
+        targetStartTime  = 0;
+        aimBlockedSince  = 0L;
+        blockTransitions = 0;
+        lastTarget       = null;
+        startPacketSent  = false;
     }
+
+    private record HitCandidate(Vec3 hitVec, Direction face) {}
 
     private static class MithrilNode {
         final BlockPos pos;
         final Vec3 hitVec;
+        final Direction face;
         final int      weight;
         float angle = 0f;
 
-        MithrilNode(BlockPos pos, Vec3 hitVec, int weight) {
+        MithrilNode(BlockPos pos, Vec3 hitVec, Direction face, int weight) {
             this.pos    = pos;
             this.hitVec = hitVec;
+            this.face   = face;
             this.weight = weight;
         }
         int getWeight() { return weight; }

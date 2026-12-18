@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
@@ -45,8 +46,7 @@ public final class UpdateChecker {
     });
     private static final AtomicBoolean UPDATE_NOTIFICATION_SENT = new AtomicBoolean();
 
-    private static volatile CompletableFuture<UpdateInfo> checkFuture;
-    private static volatile boolean lastCheckFailed;
+    private static volatile CompletableFuture<CheckResult> checkFuture;
 
     private UpdateChecker() { }
 
@@ -56,7 +56,7 @@ public final class UpdateChecker {
 
     public static void requestManualCheck() {
         Utils.addModuleMessage(ModuleManager.update.getTransName(), "Checking for Frosty updates...", "正在检查 Frosty 更新...");
-        requestCheck(true).thenAccept(update -> Minecraft.getInstance().execute(() -> notifyManualResult(update)));
+        requestCheck(true).thenAccept(result -> Minecraft.getInstance().execute(() -> notifyManualResult(result)));
     }
 
     public static void notifyIfAvailable() {
@@ -64,25 +64,23 @@ public final class UpdateChecker {
         requestCheck(false).thenAccept(UpdateChecker::notifyStartupResult);
     }
 
-    private static CompletableFuture<UpdateInfo> requestCheck() {
+    private static CompletableFuture<CheckResult> requestCheck() {
         return requestCheck(false);
     }
 
-    private static CompletableFuture<UpdateInfo> requestCheck(boolean forceRefresh) {
-        CompletableFuture<UpdateInfo> future = checkFuture;
-        if (!forceRefresh && future != null && !future.isCompletedExceptionally()) {
+    private static CompletableFuture<CheckResult> requestCheck(boolean forceRefresh) {
+        CompletableFuture<CheckResult> future = checkFuture;
+        if (!forceRefresh && isReusable(future)) {
             return future;
         }
 
         synchronized (UpdateChecker.class) {
             future = checkFuture;
-            if (forceRefresh || future == null || future.isCompletedExceptionally()) {
-                lastCheckFailed = false;
+            if (forceRefresh || !isReusable(future)) {
                 future = CompletableFuture.supplyAsync(UpdateChecker::fetchAvailableUpdate, EXECUTOR)
                         .exceptionally(error -> {
-                            lastCheckFailed = true;
                             Frosty.LOGGER.warn("Unable to check Frosty updates", error);
-                            return null;
+                            return new CheckResult(null, true);
                         });
                 checkFuture = future;
             }
@@ -90,7 +88,18 @@ public final class UpdateChecker {
         return future;
     }
 
-    private static UpdateInfo fetchAvailableUpdate() {
+    private static boolean isReusable(CompletableFuture<CheckResult> future) {
+        if (future == null || future.isCompletedExceptionally()) {
+            return false;
+        }
+        if (future.isDone()) {
+            CheckResult result = future.getNow(null);
+            return result != null && !result.failed();
+        }
+        return true;
+    }
+
+    private static CheckResult fetchAvailableUpdate() {
         HttpRequest request = HttpRequest.newBuilder(LATEST_RELEASE)
                 .timeout(REQUEST_TIMEOUT)
                 .header("Accept", "application/vnd.github+json")
@@ -100,8 +109,7 @@ public final class UpdateChecker {
         try {
             HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                Frosty.LOGGER.warn("GitHub update API returned HTTP {}", response.statusCode());
-                return null;
+                throw new IllegalStateException("GitHub update API returned HTTP " + response.statusCode());
             }
 
             JsonObject release = JsonParser.parseString(response.body()).getAsJsonObject();
@@ -109,12 +117,12 @@ public final class UpdateChecker {
             String name = stringValue(release, "name");
             ReleaseVersion remote = ReleaseVersion.parse(!tag.isBlank() ? tag : name);
             ReleaseVersion local = ReleaseVersion.parse(localVersion());
-            if (remote.compareTo(local) <= 0) return null;
+            if (remote.compareTo(local) <= 0) return new CheckResult(null, false);
 
             String gameVersion = SharedConstants.getCurrentVersion().name();
             Asset asset = findAsset(release.getAsJsonArray("assets"), gameVersion);
             String releaseUrl = stringValue(release, "html_url");
-            return new UpdateInfo(name.isBlank() ? tag : name, tag, remote, asset, releaseUrl);
+            return new CheckResult(new UpdateInfo(name.isBlank() ? tag : name, tag, remote, asset, releaseUrl), false);
         } catch (IOException | InterruptedException exception) {
             if (exception instanceof InterruptedException) Thread.currentThread().interrupt();
             throw new IllegalStateException("GitHub update request failed", exception);
@@ -133,31 +141,32 @@ public final class UpdateChecker {
         return null;
     }
 
-    private static void notifyStartupResult(UpdateInfo update) {
-        if (notificationsSuppressed()) return;
-        if (!UPDATE_NOTIFICATION_SENT.compareAndSet(false, true)) return;
+    private static void notifyStartupResult(CheckResult result) {
         Minecraft.getInstance().execute(() -> {
             if (Minecraft.getInstance().player == null) return;
-            if (update == null) {
-                sendCheckResult();
+            if (notificationsSuppressed()) return;
+            if (!UPDATE_NOTIFICATION_SENT.compareAndSet(false, true)) return;
+            if (result.update() == null) {
+                sendCheckResult(result.failed());
             } else {
-                sendUpdateNotification(update);
+                sendUpdateNotification(result.update());
             }
+            Utils.addChatMessage("Ignore this notification in Module-Update", "在版本更新模块中忽略该提示");
         });
     }
 
-    private static void notifyManualResult(UpdateInfo update) {
-        if (update == null) {
-            sendCheckResult();
+    private static void notifyManualResult(CheckResult result) {
+        if (result.update() == null) {
+            sendCheckResult(result.failed());
             return;
         }
-        sendUpdateNotification(update);
+        sendUpdateNotification(result.update());
     }
 
-    private static void sendCheckResult() {
+    private static void sendCheckResult(boolean failed) {
         Utils.addModuleMessage(ModuleManager.update.getTransName(),
-                lastCheckFailed ? "Unable to check for Frosty updates." : "Frosty is up to date.",
-                lastCheckFailed ? "无法检查 Frosty 更新" : "Frosty 已是最新版本");
+                failed ? "Unable to check for Frosty updates." : "Frosty is up to date.",
+                failed ? "无法检查 Frosty 更新" : "Frosty 已是最新版本");
     }
 
     private static void sendUpdateNotification(UpdateInfo update) {
@@ -182,7 +191,11 @@ public final class UpdateChecker {
     }
 
     private static String localVersion() {
-        return Frosty.MOD_VERSION;
+        return FabricLoader.getInstance()
+                .getModContainer(Frosty.MOD_ID)
+                .map(container -> container.getMetadata().getVersion().getFriendlyString())
+                .filter(version -> !version.isBlank() && !version.contains("${"))
+                .orElse(Frosty.MOD_VERSION);
     }
 
     private static String stringValue(JsonObject object, String key) {
@@ -191,6 +204,7 @@ public final class UpdateChecker {
 
     private record Asset(String name, String downloadUrl) { }
     private record UpdateInfo(String name, String tag, ReleaseVersion version, Asset asset, String releaseUrl) { }
+    private record CheckResult(UpdateInfo update, boolean failed) { }
 
     private record ReleaseVersion(int major, int minor, int patch, int stage, int qualifier) implements Comparable<ReleaseVersion> {
         private static final int ALPHA = 1;

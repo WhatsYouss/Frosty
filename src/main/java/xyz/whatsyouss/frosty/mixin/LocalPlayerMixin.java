@@ -32,26 +32,32 @@ public abstract class LocalPlayerMixin extends net.minecraft.client.player.Abstr
 
 
     @ModifyExpressionValue(
-            method = {"sendPosition", "tick"},
+            method = {"sendPosition", "sendChanges"},
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;getYRot()F")
     )
     private float hookSilentRotationYaw(float original) {
-        if (Rotations.rotating) {
-            return Rotations.lastServerYaw = Rotations.serverYaw;
-        }
-        return original;
+        float yaw = Rotations.rotating ? Rotations.serverYaw : original;
+        Rotations.lastServerYaw = yaw;
+        Rotations.lastServerRotationEntityId = this.getId();
+        return yaw;
     }
 
     @ModifyExpressionValue(
-            method = {"sendPosition", "tick"},
+            method = {"sendPosition", "sendChanges"},
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;getXRot()F")
     )
     private float hookSilentRotationPitch(float original) {
-        if (Rotations.rotating) {
-            Rotations.lastServerPitch = Rotations.serverPitch;
-            return Rotations.serverPitch;
+        float pitch = Rotations.rotating ? Rotations.serverPitch : original;
+        Rotations.lastServerPitch = pitch;
+        Rotations.lastServerRotationEntityId = this.getId();
+        return pitch;
+    }
+
+    @Inject(method = "sendChanges", at = @At("HEAD"))
+    private void hookPreSendChanges(CallbackInfo ci) {
+        if (this.isPassenger()) {
+            Rotations.updateServerRotation();
         }
-        return original;
     }
 
 

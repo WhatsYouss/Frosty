@@ -275,6 +275,6 @@ public class ModuleManager {
     }
 
     public static boolean isDangerousModule(Module m) {
-        return m instanceof Velocity || m instanceof Fly || m instanceof KillAura;
+        return m instanceof Velocity || m instanceof Fly;
     }
 }

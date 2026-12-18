@@ -10,6 +10,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import xyz.whatsyouss.frosty.Frosty;
@@ -74,10 +75,34 @@ public abstract class MinecraftMixin {
                 || (ModuleManager.farmingMacro != null && ModuleManager.farmingMacro.isControllingMouse()));
     }
 
+    /** Suppress vanilla held-attack block breaking while KillAura owns combat attacking. */
+    @ModifyArg(
+            method = "handleKeybinds",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;continueAttack(Z)V"),
+            index = 0
+    )
+    private boolean frosty$suppressContinueAttackForKillAura(boolean leftClick) {
+        if (ModuleManager.killAura != null && ModuleManager.killAura.shouldSuppressVanillaAttack()) {
+            return false;
+        }
+        return leftClick;
+    }
+
+    /** Execute KillAura attacks inside vanilla's handleKeybinds window before movement/sendChanges. */
+    @Inject(method = "handleKeybinds", at = @At("TAIL"))
+    private void frosty$onHandleKeybindsTail(CallbackInfo ci) {
+        if (ModuleManager.killAura != null && ModuleManager.killAura.isEnabled()) {
+            ModuleManager.killAura.onHandleKeybinds();
+        }
+    }
+
     /** Start the tracker capture only when Minecraft actually performs the vacuum's attack swing. */
     @Inject(method = "startAttack", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/player/LocalPlayer;swing(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/component/SwingAnimation;Z)Z"))
     private void frosty$beginPestTrackerOnAttack(CallbackInfoReturnable<Boolean> cir) {
+        if (ModuleManager.killAura != null && ModuleManager.killAura.isEnabled()) {
+            ModuleManager.killAura.markAttackedThisTick();
+        }
         if (ModuleManager.pestCleaner != null && ModuleManager.pestCleaner.isEnabled()) {
             ModuleManager.pestCleaner.onTrackerAttack();
         }
@@ -105,9 +130,6 @@ public abstract class MinecraftMixin {
                 if (sidebar.contains("skyblock")) {
                     frosty$skyblockUpdateChecked = true;
                     UpdateChecker.notifyIfAvailable();
-                    if (!ModuleManager.update.ignoreNotifications.isToggled()) {
-                        Utils.addChatMessage("Ignore this notification in Module-Update", "在版本更新模块中忽略该提示");
-                    }
                 }
             }
             Frosty.EVENT_BUS.post(new PreUpdateEvent());
